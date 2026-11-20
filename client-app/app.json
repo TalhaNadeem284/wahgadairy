@@ -1,0 +1,27 @@
+{
+  "expo": {
+    "name": "Wahga Dairy",
+    "slug": "wahga-dairy-client",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#f4f6f8",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.wahgadairy.client"
+    },
+    "android": {
+      "package": "com.wahgadairy.client",
+      "adaptiveIcon": {
+        "backgroundColor": "#dcfce7",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      }
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    }
+  }
+}

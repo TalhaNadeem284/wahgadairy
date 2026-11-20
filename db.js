@@ -50,6 +50,16 @@ function guessSociety(...texts) {
   if (/MODEL\s*TOWN/i.test(t)) return "Model Town";
   return "Other";
 }
+/** Guess the house no from the start of a client's name / address ("17 K DREAM GARDEN" → "17 K", "House 23 AWT" → "23"). */
+function guessHouseNo(...texts) {
+  for (const t of texts) {
+    const m = /^\s*(?:house\s*(?:no\.?)?\s*#?\s*|h\.?\s*(?:no\.?|#)\s*)?([A-Za-z]?-?\d+(?:[\s-]?[A-Za-z])?)\b/i.exec(t || "");
+    if (m) return m[1].toUpperCase();
+  }
+  return null;
+}
+/** "17-K", "17 k", "17K" all compare equal. */
+const houseKey = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const PAYMENT_METHODS = ["cash", "bank transfer", "easypaisa", "jazzcash", "cheque", "other"];
 
 /* ------------------------------------------------------------------ */
@@ -508,6 +518,24 @@ function migrate() {
       note TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_suppay_date ON supplier_payments(date);
+    CREATE TABLE IF NOT EXISTS entry_challenges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+      entry_id INTEGER,
+      date TEXT NOT NULL,
+      milk_category TEXT,
+      entry_litres REAL,
+      entry_amount REAL,
+      claimed_litres REAL,
+      message TEXT,
+      status TEXT NOT NULL DEFAULT 'open',
+      reply TEXT,
+      corrected_litres REAL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+      resolved_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_challenges_client ON entry_challenges(client_id);
+    CREATE INDEX IF NOT EXISTS idx_challenges_status ON entry_challenges(status);
   `);
   // Columns added after the first release — safe on existing databases.
   ensureColumn("clients", "default_litres", "REAL NOT NULL DEFAULT 0");
@@ -528,6 +556,14 @@ function migrate() {
   ensureColumn("staff", "opening_owed", "REAL NOT NULL DEFAULT 0");
   ensureColumn("staff", "salary_type", "TEXT NOT NULL DEFAULT 'fixed'");   // 'fixed' | 'variable' (entered month by month)   // salary already owed before start_date (e.g. last month)
   ensureColumn("clients", "society", "TEXT");
+  // Client app login = house no + society. Filled from the name/address the first time
+  // (e.g. "17 K DREAM GARDEN" → "17 K"); fix it on the client form when the guess is wrong.
+  if (ensureColumn("clients", "house_no", "TEXT")) {
+    for (const c of all("SELECT id, name, address FROM clients")) {
+      const h = guessHouseNo(c.name, c.address);
+      if (h) db.run("UPDATE clients SET house_no = ? WHERE id = ?", [h, c.id]);
+    }
+  }
   for (const c of all("SELECT id, name, address FROM clients WHERE society IS NULL OR society = ''")) {
     db.run("UPDATE clients SET society = ? WHERE id = ?", [guessSociety(c.name, c.address), c.id]);
   }
@@ -747,25 +783,29 @@ function saveClient(c) {
     run(
       `UPDATE clients SET name=?, phone=?, address=?, price_per_litre=?, milk_category=?,
         default_litres=?, opening_balance=?, active=?, note=?, cash_on_delivery=?,
-        billing_cycle=COALESCE(?, billing_cycle), society=?, updated_at=datetime('now','localtime') WHERE id=?`,
+        billing_cycle=COALESCE(?, billing_cycle), society=?, house_no=COALESCE(?, house_no), updated_at=datetime('now','localtime') WHERE id=?`,
       [
         c.name.trim(), c.phone || null, c.address || null,
         Number(c.price_per_litre) || 0, cat, defL,
         Number(c.opening_balance) || 0, c.active ? 1 : 0, c.note || null, c.cash_on_delivery ? 1 : 0,
-        BILLING_CYCLES.includes(c.billing_cycle) ? c.billing_cycle : null, society, c.id,
+        BILLING_CYCLES.includes(c.billing_cycle) ? c.billing_cycle : null, society,
+        // callers that don't send it keep the old one; blank → guess again from name / address
+        c.house_no === undefined ? null : String(c.house_no).trim() || guessHouseNo(c.name, c.address) || "",
+        c.id,
       ]
     );
     if (c.cash_on_delivery) syncAllCashOnDelivery(c.id);
     return getClient(c.id);
   }
   const id = insert(
-    `INSERT INTO clients (name, phone, address, price_per_litre, milk_category, default_litres, opening_balance, active, note, cash_on_delivery, billing_cycle, society)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO clients (name, phone, address, price_per_litre, milk_category, default_litres, opening_balance, active, note, cash_on_delivery, billing_cycle, society, house_no)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       c.name.trim(), c.phone || null, c.address || null,
       Number(c.price_per_litre) || 0, cat, defL,
       Number(c.opening_balance) || 0, c.active ? 1 : 0, c.note || null, c.cash_on_delivery ? 1 : 0,
       BILLING_CYCLES.includes(c.billing_cycle) ? c.billing_cycle : "monthly", society,
+      String(c.house_no || "").trim() || guessHouseNo(c.name, c.address),
     ]
   );
   return getClient(id);
@@ -2297,7 +2337,214 @@ function morningDailySheet(from, to, buyerId) {
   return { from, to, days, byBuyer, totals, buyer: buyer ? buyer.name : null, settings: getSettings(), generated: new Date().toLocaleDateString("en-CA") };
 }
 
+/* ------------------------------------------------------------------ */
+/*  client app (portal): a client sees only their own milk + payments  */
+/*  and can challenge a day's entry. Called by server/index.js only.   */
+/* ------------------------------------------------------------------ */
+const CHALLENGE_STATUSES = ["open", "mistake", "correct"];
+
+/** Ties a saved login to the client's current house no + society: change either and the phone has to log in again. */
+function portalTag(c) {
+  return houseKey(c.house_no) + "|" + (c.society || "");
+}
+
+/**
+ * House no + society → the client. Several active clients at one house:
+ * returns { choices } so the app can ask which one (then call again with clientId).
+ */
+function portalLogin(houseNo, society, clientId) {
+  ensureFresh();
+  const key = houseKey(houseNo);
+  if (!key) throw new Error("Enter your house number.");
+  if (!SOCIETIES.includes(society)) throw new Error("Pick your society.");
+  const matches = all("SELECT id, name, house_no, society FROM clients WHERE active = 1 AND society = ?", [society])
+    .filter((c) => houseKey(c.house_no) === key);
+  if (!matches.length) throw new Error(`No account found for house ${houseNo} in ${society}. Please call the dairy.`);
+  const pick = clientId ? matches.find((c) => c.id === Number(clientId)) : matches.length === 1 ? matches[0] : null;
+  if (!pick) return { choices: matches.map((c) => ({ id: c.id, name: c.name })) };
+  return { client_id: pick.id, tag: portalTag(pick) };
+}
+
+/** Is a saved login still good? (client still active, same house + society) */
+function portalCheck(clientId, tag) {
+  const c = get("SELECT id, active, house_no, society FROM clients WHERE id = ?", [clientId]);
+  return !!c && !!c.active && portalTag(c) === tag;
+}
+
+function portalSummary(clientId) {
+  ensureFresh();
+  const c = get("SELECT * FROM clients WHERE id = ?", [clientId]);
+  if (!c) throw new Error("Account not found.");
+  const st = getSettings();
+  const last = get("SELECT date, amount FROM payments WHERE client_id = ? ORDER BY date DESC, id DESC LIMIT 1", [clientId]);
+  return {
+    client: {
+      id: c.id, name: c.name, house_no: c.house_no || "", society: c.society || "",
+      price_per_litre: c.price_per_litre, milk_category: c.milk_category,
+      billing_cycle: c.billing_cycle, cash_on_delivery: !!c.cash_on_delivery,
+    },
+    balance: clientBalance(clientId),
+    last_payment: last || null,
+    open_challenges: get("SELECT COUNT(*) n FROM entry_challenges WHERE client_id = ? AND status = 'open'", [clientId]).n,
+    shop: {
+      name: st.shop_name || "", phone: st.shop_phone || "", currency: st.currency || "Rs",
+      bank_name: st.pay_bank_name || "", account_title: st.pay_account_title || "",
+      account_no: st.pay_account_no || "", wallet: st.pay_wallet || "", note: st.pay_note || "",
+    },
+    today: new Date().toLocaleDateString("en-CA"),
+  };
+}
+
+/** One month (YYYY-MM) of a client's milk, day by day, with each entry's challenge status and the month's payments. */
+function portalMonth(clientId, month) {
+  ensureFresh();
+  const today = new Date().toLocaleDateString("en-CA");
+  const ym = /^\d{4}-\d{2}$/.test(month || "") ? month : today.slice(0, 7);
+  const [y, m] = ym.split("-").map(Number);
+  const from = ym + "-01";
+  let to = `${ym}-${String(new Date(y, m, 0).getDate()).padStart(2, "0")}`;
+  if (to > today) to = today;
+  if (from > today) {
+    return { month: ym, from, to: from, days: [], payments: [], opening_balance: clientBalance(clientId), closing_balance: clientBalance(clientId), litres: 0, billed: 0, paid: 0 };
+  }
+  const s = statementCore(clientId, from, to);
+  const challenges = all(
+    "SELECT * FROM entry_challenges WHERE client_id = ? AND date BETWEEN ? AND ? ORDER BY id DESC", [clientId, from, to]
+  );
+  const latestFor = (pred) => challenges.find(pred) || null;
+  const days = s.by_day.map((d) => ({
+    date: d.date,
+    litres: d.litres,
+    amount: d.amount,
+    entries: s.entries.filter((e) => e.date === d.date).map((e) => ({
+      id: e.id, milk_category: e.milk_category, litres: e.quantity_litres,
+      price_per_litre: e.price_per_litre, amount: e.total_amount,
+      challenge: latestFor((ch) => ch.entry_id === e.id),
+    })),
+    // a challenge about a day with no entry ("you gave milk but didn't write it")
+    challenge: latestFor((ch) => !ch.entry_id && ch.date === d.date),
+  })).reverse(); // newest day first
+  return {
+    month: ym, from, to, days,
+    payments: s.payments.slice().reverse().map((p) => ({ id: p.id, date: p.date, amount: p.amount, method: p.method || "", note: p.note || "" })),
+    opening_balance: s.opening_balance,
+    closing_balance: s.closing_balance,
+    litres: s.period_litres, billed: s.period_billed, paid: s.period_paid,
+  };
+}
+
+function portalPayments(clientId) {
+  ensureFresh();
+  const rows = all("SELECT id, date, amount, method, note FROM payments WHERE client_id = ? ORDER BY date DESC, id DESC LIMIT 300", [clientId]);
+  return { payments: rows, total: round2(get("SELECT COALESCE(SUM(amount),0) t FROM payments WHERE client_id = ?", [clientId]).t) };
+}
+
+function portalChallenges(clientId) {
+  ensureFresh();
+  return all("SELECT * FROM entry_challenges WHERE client_id = ? ORDER BY id DESC LIMIT 200", [clientId]);
+}
+
+/** Client says a day's entry is wrong. `entry_id` for an entry, or just `date` for a day with no entry. */
+function portalChallenge(clientId, ch = {}) {
+  const today = new Date().toLocaleDateString("en-CA");
+  const message = String(ch.message || "").trim().slice(0, 500);
+  const claimed = ch.claimed_litres === "" || ch.claimed_litres == null ? null : Number(ch.claimed_litres);
+  if (claimed !== null && !(claimed >= 0 && claimed < 1000)) throw new Error("Enter the litres you actually got.");
+  if (!message && claimed === null) throw new Error("Write what is wrong, or how many litres you got.");
+  let entry = null;
+  let date = ch.date;
+  if (ch.entry_id) {
+    entry = get("SELECT * FROM milk_entries WHERE id = ? AND client_id = ?", [ch.entry_id, clientId]);
+    if (!entry) throw new Error("That entry was not found — pull down to refresh.");
+    date = entry.date;
+  } else if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "") || date > today) {
+    throw new Error("Pick the day.");
+  }
+  const dup = entry
+    ? get("SELECT id FROM entry_challenges WHERE entry_id = ? AND status = 'open'", [entry.id])
+    : get("SELECT id FROM entry_challenges WHERE client_id = ? AND date = ? AND entry_id IS NULL AND status = 'open'", [clientId, date]);
+  if (dup) throw new Error("You already challenged this day. The dairy will check it soon.");
+  const id = insert(
+    `INSERT INTO entry_challenges (client_id, entry_id, date, milk_category, entry_litres, entry_amount, claimed_litres, message)
+     VALUES (?,?,?,?,?,?,?,?)`,
+    [clientId, entry ? entry.id : null, date, entry ? entry.milk_category : null,
+      entry ? entry.quantity_litres : 0, entry ? entry.total_amount : 0, claimed, message || null]
+  );
+  return get("SELECT * FROM entry_challenges WHERE id = ?", [id]);
+}
+
+/* ---- challenges on the desktop ---- */
+function listChallenges(filter = {}) {
+  ensureFresh();
+  const where = [];
+  const params = [];
+  if (filter.status === "resolved") where.push("ch.status <> 'open'");
+  else if (CHALLENGE_STATUSES.includes(filter.status)) { where.push("ch.status = ?"); params.push(filter.status); }
+  if (filter.clientId) { where.push("ch.client_id = ?"); params.push(filter.clientId); }
+  return all(
+    `SELECT ch.*, c.name AS client_name, c.house_no, c.society, c.phone,
+            e.quantity_litres AS current_litres, e.total_amount AS current_amount, e.price_per_litre AS current_price
+     FROM entry_challenges ch JOIN clients c ON c.id = ch.client_id
+     LEFT JOIN milk_entries e ON e.id = ch.entry_id
+     ${where.length ? "WHERE " + where.join(" AND ") : ""}
+     ORDER BY CASE ch.status WHEN 'open' THEN 0 ELSE 1 END, ch.id DESC LIMIT 300`,
+    params
+  );
+}
+
+/** For the sidebar badge + "new challenge" notification. */
+function challengeCounts() {
+  ensureFresh();
+  const latest = get(
+    `SELECT ch.id, ch.date, c.name AS client_name FROM entry_challenges ch JOIN clients c ON c.id = ch.client_id
+     WHERE ch.status = 'open' ORDER BY ch.id DESC LIMIT 1`
+  );
+  return { open: get("SELECT COUNT(*) n FROM entry_challenges WHERE status = 'open'").n, latest: latest || null };
+}
+
+/**
+ * Answer a challenge. status 'mistake' = the client is right; with corrected_litres
+ * the day's entry is fixed too (0 removes it, no entry yet → one is added at the
+ * client's price). status 'correct' = the entry stays as it is.
+ */
+function resolveChallenge(r = {}) {
+  if (!["mistake", "correct"].includes(r.status)) throw new Error("Choose mistake or correct.");
+  const fix = r.status === "mistake" && r.corrected_litres !== "" && r.corrected_litres != null;
+  const qty = fix ? Number(r.corrected_litres) : null;
+  if (fix && !(qty >= 0)) throw new Error("Enter the correct litres (0 removes the entry).");
+  tx(() => {
+    const ch = get("SELECT * FROM entry_challenges WHERE id = ?", [r.id]);
+    if (!ch) throw new Error("Challenge not found.");
+    if (fix) {
+      const client = get("SELECT price_per_litre, milk_category FROM clients WHERE id = ?", [ch.client_id]);
+      const cat = ch.milk_category || client.milk_category;
+      const entry = (ch.entry_id && get("SELECT * FROM milk_entries WHERE id = ?", [ch.entry_id]))
+        || get("SELECT * FROM milk_entries WHERE client_id = ? AND date = ? AND milk_category = ?", [ch.client_id, ch.date, cat]);
+      if (entry && qty === 0) {
+        db.run("DELETE FROM milk_entries WHERE id = ?", [entry.id]);
+      } else if (entry) {
+        db.run("UPDATE milk_entries SET quantity_litres = ?, total_amount = ? WHERE id = ?", [qty, round2(qty * entry.price_per_litre), entry.id]);
+      } else if (qty > 0) {
+        if (!(client.price_per_litre > 0)) throw new Error("This client has no price per litre — set it first.");
+        db.run(
+          "INSERT INTO milk_entries (client_id, date, quantity_litres, milk_category, price_per_litre, total_amount, note) VALUES (?,?,?,?,?,?,?)",
+          [ch.client_id, ch.date, qty, cat, client.price_per_litre, round2(qty * client.price_per_litre), "Fixed from client challenge"]
+        );
+        db.run("UPDATE entry_challenges SET entry_id = ? WHERE id = ?", [lastId(), ch.id]);
+      }
+      syncCashOnDelivery(ch.client_id, ch.date);
+    }
+    db.run(
+      "UPDATE entry_challenges SET status = ?, reply = ?, corrected_litres = ?, resolved_at = datetime('now','localtime') WHERE id = ?",
+      [r.status, String(r.reply || "").trim() || null, fix ? qty : null, r.id]
+    );
+  });
+  return get("SELECT * FROM entry_challenges WHERE id = ?", [r.id]);
+}
+
 module.exports = {
+  portalLogin, portalCheck, portalSummary, portalMonth, portalPayments, portalChallenges, portalChallenge,
+  listChallenges, challengeCounts, resolveChallenge,
   milkPlan, saveMilkPlan, deleteMilkPlan,
   MILK_CATEGORIES, EXPENSE_CATEGORIES, PAYMENT_METHODS, BILLING_CYCLES, SOCIETIES,
   open, openRemote, rawDb, exportBytes, isOpen, currentPath, ensureFresh, fileMtime,

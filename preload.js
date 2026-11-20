@@ -39,6 +39,10 @@ contextBridge.exposeInMainWorld("api", {
   clientSave: (c) => invoke("clients:save", c),
   clientDelete: (id) => invoke("clients:delete", id),
 
+  challengesList: (filter) => invoke("challenges:list", filter),
+  challengeCounts: () => invoke("challenges:counts"),
+  challengeResolve: (r) => invoke("challenges:resolve", r),
+
   entriesList: (filter) => invoke("entries:list", filter),
   entrySave: (e) => invoke("entries:save", e),
   entryDelete: (id) => invoke("entries:delete", id),

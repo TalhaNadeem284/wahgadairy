@@ -339,6 +339,11 @@ handle("clients:get", (id) => { requireDb(); return db.getClient(id); });
 handle("clients:save", (c) => { requireDb(); return db.saveClient(c); });
 handle("clients:delete", (id) => { requireDb(); return db.deleteClient(id); });
 
+/* ---------- client app challenges ---------- */
+handle("challenges:list", (filter) => { requireDb(); return db.listChallenges(filter || {}); });
+handle("challenges:counts", () => { requireDb(); return db.challengeCounts(); });
+handle("challenges:resolve", (r) => { requireDb(); return db.resolveChallenge(r); });
+
 /* ---------- milk entries ---------- */
 handle("entries:list", (filter) => { requireDb(); return db.listEntries(filter || {}); });
 handle("entries:save", (e) => { requireDb(); return db.saveEntry(e); });

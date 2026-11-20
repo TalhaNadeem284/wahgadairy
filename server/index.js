@@ -12,6 +12,7 @@
  *   TURSO_DATABASE_URL   libsql://<db>-<org>.turso.io
  *   TURSO_AUTH_TOKEN     database token
  *   APP_PASSWORD         shared password the desktop app sends
+ *   CLIENT_TOKEN_SECRET  optional; signs client-app logins (default: derived from APP_PASSWORD)
  *   TZ                   Asia/Karachi  ("today", localtime defaults)
  *   PORT                 set by Render
  */
@@ -117,9 +118,88 @@ function noteFail(ip) {
   fails.set(ip, f);
 }
 
+/* ---------- client app auth ----------
+ * A client logs in once with house no + society and gets a signed token
+ * "<base64url payload>.<hmac>". The payload carries the house/society tag, so
+ * changing either on the desktop logs that phone out. Tokens never give
+ * access to /api/* — only to the client's own data under /client/*. */
+const TOKEN_SECRET = process.env.CLIENT_TOKEN_SECRET || crypto.createHash("sha256").update("wahga-client-token:" + PASSWORD).digest();
+const b64url = (buf) => Buffer.from(buf).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
+function signToken(clientId, tag) {
+  const payload = b64url(JSON.stringify({ c: clientId, t: tag, iat: Date.now() }));
+  return payload + "." + b64url(crypto.createHmac("sha256", TOKEN_SECRET).update(payload).digest());
+}
+function readToken(req) {
+  const h = req.headers.authorization || "";
+  const [payload, sig] = (h.startsWith("Bearer ") ? h.slice(7) : "").split(".");
+  if (!payload || !sig) return null;
+  const want = Buffer.from(b64url(crypto.createHmac("sha256", TOKEN_SECRET).update(payload).digest()));
+  const given = Buffer.from(sig);
+  if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return null;
+  try {
+    const p = JSON.parse(Buffer.from(payload.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8"));
+    return Number.isInteger(p.c) ? p : null;
+  } catch { return null; }
+}
+// wrong house numbers are common (typos), so allow more tries than the admin password
+const loginFails = new Map(); // ip -> { n, until }
+function loginBlocked(ip) {
+  const f = loginFails.get(ip);
+  return f && f.until > Date.now();
+}
+function noteLoginFail(ip) {
+  const f = loginFails.get(ip) || { n: 0, until: 0 };
+  f.n += 1;
+  if (f.n >= 15) f.until = Date.now() + 5 * 60_000;
+  loginFails.set(ip, f);
+}
+
+async function clientRoute(req, res, url, ip) {
+  const p = url.pathname;
+  if (p === "/client/societies" && req.method === "GET") {
+    return send(res, 200, { ok: true, societies: db.SOCIETIES }, req);
+  }
+  if (p === "/client/login" && req.method === "POST") {
+    if (loginBlocked(ip)) return send(res, 429, { ok: false, error: "Too many tries — wait 5 minutes." }, req);
+    const b = JSON.parse((await readBody(req, 10_000)) || "{}");
+    try {
+      const r = await serial(() => call("portalLogin", [b.house_no, b.society, b.client_id]));
+      if (r.choices) return send(res, 200, { ok: true, choices: r.choices }, req);
+      loginFails.delete(ip);
+      return send(res, 200, { ok: true, token: signToken(r.client_id, r.tag) }, req);
+    } catch (err) {
+      noteLoginFail(ip);
+      return send(res, 200, { ok: false, error: err.message || String(err) }, req);
+    }
+  }
+
+  const tok = readToken(req);
+  if (!tok || !(await serial(() => call("portalCheck", [tok.c, tok.t])))) {
+    return send(res, 401, { ok: false, error: "Please log in again." }, req);
+  }
+  const reply = async (fn, args) => {
+    try {
+      return send(res, 200, { ok: true, data: await serial(() => call(fn, [tok.c, ...args])) }, req);
+    } catch (err) {
+      return send(res, 200, { ok: false, error: err.message || String(err) }, req);
+    }
+  };
+  if (p === "/client/summary" && req.method === "GET") return reply("portalSummary", []);
+  if (p === "/client/month" && req.method === "GET") return reply("portalMonth", [url.searchParams.get("m") || ""]);
+  if (p === "/client/payments" && req.method === "GET") return reply("portalPayments", []);
+  if (p === "/client/challenges" && req.method === "GET") return reply("portalChallenges", []);
+  if (p === "/client/challenges" && req.method === "POST") {
+    // the save bumps `version`, so open desktops pick the new challenge up on their next poll
+    return reply("portalChallenge", [JSON.parse((await readBody(req, 10_000)) || "{}")]);
+  }
+  return send(res, 404, { ok: false, error: "Not found" }, req);
+}
+
 /* ---------- http ---------- */
 // The Android app's web view runs on https://localhost; the desktop app sends no Origin.
-const ALLOWED_ORIGINS = new Set(["https://localhost", "http://localhost", "capacitor://localhost"]);
+// EXTRA_ORIGINS (comma separated) lets a web build of the client app call the server, e.g. while testing.
+const ALLOWED_ORIGINS = new Set(["https://localhost", "http://localhost", "capacitor://localhost",
+  ...(process.env.EXTRA_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean)]);
 function cors(req, res) {
   const o = req.headers.origin;
   if (o && ALLOWED_ORIGINS.has(o)) {
@@ -166,6 +246,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === "/" || url.pathname === "/healthz") {
       return send(res, 200, { ok: true, service: "wahga-dairy-api" }, req);
     }
+    if (url.pathname.startsWith("/client/")) return await clientRoute(req, res, url, ip);
     if (!url.pathname.startsWith("/api/")) return send(res, 404, { ok: false, error: "Not found" }, req);
     if (blocked(ip)) return send(res, 429, { ok: false, error: "Too many wrong passwords — wait a few minutes." }, req);
     if (!authorized(req)) {

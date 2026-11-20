@@ -53,6 +53,10 @@ button { font-family: inherit; }
   font-size: 13.5px;
 }
 #sidebar nav button .ic { width: 18px; text-align: center; opacity: .9; }
+#sidebar nav button .nav-badge {
+  margin-left: auto; min-width: 20px; padding: 1px 7px; border-radius: 999px;
+  background: var(--danger); color: #fff; font-size: 11.5px; font-weight: 700; text-align: center;
+}
 #sidebar nav button:hover { background: rgba(255, 255, 255, .08); color: #fff; }
 #sidebar nav button.active { background: #16a34a; color: #fff; font-weight: 600; }
 #sidebar .spacer { flex: 1; }

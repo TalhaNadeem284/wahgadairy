@@ -160,6 +160,7 @@ const NAV = [
   { id: "order", label: "Milk Order", icon: "🛒" },
   { id: "daily", label: "Daily Entry", icon: "📝" },
   { id: "clients", label: "Clients", icon: "👥" },
+  { id: "challenges", label: "Client Challenges", icon: "⚠️" },
   { id: "settlements", label: "Settlements", icon: "💰" },
   { id: "entries", label: "Milk Entries", icon: "🥛" },
   { id: "morning", label: "Morning Milk", icon: "🌅" },
@@ -183,8 +184,30 @@ function renderNav() {
     nav.append(el("button", {
       class: currentView === item.id ? "active" : "",
       onclick: () => go(item.id),
-    }, [el("span", { class: "ic", text: item.icon }), item.label]));
+    }, [
+      el("span", { class: "ic", text: item.icon }), item.label,
+      item.id === "challenges" && openChallenges > 0 ? el("span", { class: "nav-badge", text: String(openChallenges) }) : null,
+    ]));
   }
+}
+
+/* ---- client app challenges: sidebar badge + a Windows notification when a new one comes in ---- */
+let openChallenges = 0;
+let lastChallengeId = null; // newest open challenge already announced (null = not checked yet)
+async function checkChallenges() {
+  let r;
+  try { r = await rpc(A.challengeCounts()); } catch { return; }
+  const latestId = r.latest ? r.latest.id : 0;
+  if (lastChallengeId !== null && latestId > lastChallengeId) {
+    const msg = `${r.latest.client_name} challenged the milk entry of ${fmtDate(r.latest.date)}`;
+    toast("⚠️ " + msg);
+    try {
+      const n = new Notification("New client challenge", { body: msg });
+      n.onclick = () => { window.focus(); go("challenges"); };
+    } catch { /* notifications blocked — the toast + badge still show it */ }
+  }
+  lastChallengeId = Math.max(lastChallengeId || 0, latestId);
+  if (r.open !== openChallenges) { openChallenges = r.open; renderNav(); }
 }
 
 async function refreshDbInfo() {
@@ -1312,8 +1335,8 @@ VIEWS.clients = async (main) => {
         { text: "" }, { text: "" },
       ],
       empty: "No clients yet.",
-      search: ["name", "phone", "address", "milk_category"],
-      searchPlaceholder: "Search by name, phone or address…",
+      search: ["name", "phone", "address", "house_no", "milk_category"],
+      searchPlaceholder: "Search by name, phone, house no or address…",
     }));
   }
   VIEWS.clients._reload = load;
@@ -1334,6 +1357,7 @@ async function clientDrawer(id) {
     cash_on_delivery: client ? !!client.cash_on_delivery : false,
     billing_cycle: client?.billing_cycle || "monthly",
     society: client?.society || "",
+    house_no: client?.house_no || "",
     note: client?.note || "",
   };
   const drawer = el("div", { class: "drawer" });
@@ -1349,6 +1373,7 @@ async function clientDrawer(id) {
   const cycleI = selectBox(BILLING_CYCLE_OPTIONS, f.billing_cycle);
   const societyI = selectBox([{ value: "", label: "Auto (from name / address)" }, ...SOCIETY_ORDER.map((s) => ({ value: s, label: s }))], f.society);
   const noteI = el("textarea", { placeholder: "Optional" }, f.note);
+  const houseI = input({ value: f.house_no, placeholder: "e.g. 17 K — blank = guessed from the name / address" });
 
   drawer.append(el("h2", { text: client ? "Edit client" : "Add client" }));
   const balCell = client ? el("strong", { class: client.balance > 0 ? "badge red" : "badge green", text: money(client.balance) }) : null;
@@ -1375,6 +1400,7 @@ async function clientDrawer(id) {
   drawer.append(field("Phone", phoneI));
   drawer.append(field("Address", addrI));
   drawer.append(field("Society / area — clients are grouped by this on every page", societyI));
+  drawer.append(field("House no — the client logs in to the client app with this + society", houseI));
   drawer.append(field("Price per litre (" + currency() + ")", priceI));
   drawer.append(field("Milk category", catI));
   drawer.append(field("Usual litres / day — used by “Fill usual amounts” on Daily Entry", dailyI));
@@ -1422,7 +1448,7 @@ async function clientDrawer(id) {
         name: nameI.value, phone: phoneI.value, address: addrI.value,
         price_per_litre: priceI.value, milk_category: catI.value,
         default_litres: dailyI.value, opening_balance: openI.value,
-        active: activeI.checked, cash_on_delivery: codI.checked, billing_cycle: cycleI.value, society: societyI.value, note: noteI.value,
+        active: activeI.checked, cash_on_delivery: codI.checked, billing_cycle: cycleI.value, society: societyI.value, house_no: houseI.value, note: noteI.value,
       }));
       toast("Saved", "ok");
       close();
@@ -1436,6 +1462,88 @@ async function clientDrawer(id) {
     close();
     VIEWS.clients._reload && VIEWS.clients._reload();
   }
+}
+
+/* ---- client app challenges ---- */
+const CHALLENGE_BADGE = {
+  open: ["badge amber", "Open"],
+  mistake: ["badge red", "Our mistake"],
+  correct: ["badge green", "Entry was correct"],
+};
+function challengeBadge(status) {
+  const [cls, text] = CHALLENGE_BADGE[status] || ["badge gray", status];
+  return el("span", { class: cls, text });
+}
+
+VIEWS.challenges = async (main) => {
+  const state = { status: "open" };
+  main.innerHTML = "";
+  main.append(pageHead("Client Challenges", "Clients use the Wahga Dairy client app to say a day's milk entry is wrong. Click a row to answer it."));
+  main.append(el("div", { style: "margin-bottom:14px" }, [
+    segmented([["open", "Open"], ["resolved", "Answered"], ["all", "All"]], state.status, (v) => { state.status = v; load(); }),
+  ]));
+  const container = el("div");
+  main.append(container);
+
+  async function load() {
+    container.innerHTML = "<div class='spin'>Loading…</div>";
+    const rows = await rpc(A.challengesList({ status: state.status === "all" ? undefined : state.status }));
+    container.innerHTML = "";
+    container.append(dataTable([
+      { header: "Day", render: (r) => fmtDate(r.date) },
+      { header: "Client", render: (r) => el("div", {}, [el("strong", { text: r.client_name }), el("div", { class: "mini", text: [r.house_no, r.society].filter(Boolean).join(" · ") })]) },
+      { header: "Our entry", num: true, render: (r) => (r.entry_litres > 0 ? litres(r.entry_litres) + " · " + money(r.entry_amount) : "No entry") },
+      { header: "Client says", num: true, render: (r) => (r.claimed_litres == null ? "—" : litres(r.claimed_litres)) },
+      { header: "Message", render: (r) => r.message || "—" },
+      { header: "Sent", render: (r) => fmtDate(r.created_at) + " " + String(r.created_at || "").slice(11, 16) },
+      { header: "Status", render: (r) => challengeBadge(r.status) },
+    ], rows, {
+      onRowClick: (r) => challengeModal(r, () => { load(); checkChallenges(); }),
+      search: ["client_name", "house_no", "society", "message", "date"],
+      searchPlaceholder: "Search by client, house no or message…",
+      empty: state.status === "open" ? "No open challenges 🎉" : "Nothing here yet.",
+    }));
+  }
+  await load();
+  checkChallenges();
+};
+
+function challengeModal(ch, onDone) {
+  const box = el("div", { class: "modal", style: "width:500px" });
+  const open = ch.status === "open";
+  const statusI = segmented([["mistake", "❌ Our entry was a mistake"], ["correct", "✅ Entry is correct"]], ch.status === "correct" ? "correct" : "mistake", (v) => { status = v; fixWrap.hidden = v !== "mistake"; });
+  let status = ch.status === "correct" ? "correct" : "mistake";
+  const nowL = ch.entry_id ? (ch.current_litres ?? ch.entry_litres) : 0;
+  const fixI = input({ type: "number", min: "0", step: "0.25", value: ch.claimed_litres ?? "", placeholder: "Correct litres — leave blank to keep " + litres(nowL) });
+  const replyI = el("textarea", { placeholder: "Reply the client will see in the app (optional)" }, ch.reply || "");
+  const fixWrap = field("Fix the entry to (litres) — 0 removes it", fixI);
+  fixWrap.hidden = status !== "mistake";
+
+  box.append(el("h2", { text: "Challenge — " + ch.client_name }));
+  box.append(el("div", { style: "background:var(--surface-2);border-radius:8px;padding:10px 12px;margin-bottom:14px;line-height:1.7" }, [
+    el("div", {}, ["Day: ", el("strong", { text: fmtDate(ch.date) }), ch.milk_category ? " · " + titleCase(ch.milk_category) : ""]),
+    el("div", {}, ["Our entry: ", el("strong", { text: ch.entry_litres > 0 ? litres(ch.entry_litres) + " · " + money(ch.entry_amount) : "no milk written for this day" }),
+      ch.entry_id && ch.current_litres != null && ch.current_litres !== ch.entry_litres ? el("span", { class: "mini", text: " (now " + litres(ch.current_litres) + ")" }) : null]),
+    el("div", {}, ["Client says: ", el("strong", { text: ch.claimed_litres == null ? "—" : litres(ch.claimed_litres) })]),
+    ch.message ? el("div", {}, ["Message: ", el("em", { text: ch.message })]) : null,
+    el("div", { class: "mini" }, ["Status: ", challengeBadge(ch.status), ch.resolved_at ? " · answered " + fmtDate(ch.resolved_at) : ""]),
+  ]));
+  box.append(el("div", { style: "margin-bottom:12px" }, [statusI]));
+  box.append(fixWrap);
+  box.append(field("Reply to the client", replyI));
+  if (!open) box.append(el("div", { class: "mini", style: "margin-bottom:8px", text: "Already answered — saving again changes the answer (and fixes the entry again if you give litres)." }));
+
+  const close = openOverlay(box, { center: true });
+  box.append(el("div", { class: "drawer-actions" }, [
+    el("button", { class: "btn", onclick: async () => {
+      try {
+        await rpc(A.challengeResolve({ id: ch.id, status, reply: replyI.value, corrected_litres: status === "mistake" ? fixI.value : "" }));
+        toast(status === "mistake" ? (fixI.value !== "" ? "Marked as our mistake — entry fixed" : "Marked as our mistake") : "Marked as correct", "ok");
+        close(); onDone && onDone();
+      } catch (e) { toast(e.message, "err"); }
+    } }, "Save answer"),
+    el("button", { class: "btn ghost", onclick: close }, "Cancel"),
+  ]));
 }
 
 /** Full-screen-ish payments manager for one client — kept out of the client
@@ -4323,6 +4431,8 @@ async function boot() {
   $("#sidebar").classList.remove("hidden");
   await refreshDbInfo();
   go("dashboard");
+  checkChallenges();
+  setInterval(checkChallenges, 20000);
 }
 
 // remember that something was typed, so Refresh can warn before throwing it away
@@ -4332,6 +4442,7 @@ let externalChangeQueued = false;
 A.onExternalChange(() => {
   if (externalChangeQueued) return;
   externalChangeQueued = true;
+  checkChallenges();
   toast("Data updated from another computer — refreshing…");
   setTimeout(() => {
     externalChangeQueued = false;
