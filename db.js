@@ -50,8 +50,23 @@ function guessSociety(...texts) {
   if (/MODEL\s*TOWN/i.test(t)) return "Model Town";
   return "Other";
 }
-/** Guess the house no from the start of a client's name / address ("17 K DREAM GARDEN" → "17 K", "House 23 AWT" → "23"). */
+/** Guess the house no from the start of a client's name / address
+ *  ("17 K DREAM GARDEN" → "17 K", "115 AA TRICONE" → "115 AA", "House 23 AWT" → "23"). */
 function guessHouseNo(...texts) {
+  for (const t of texts) {
+    // block letters after the number: up to 3 (A, AA, MMM), but never a society short name like AWT / DHA
+    // plus a "/2" part (portion of a house, e.g. "197 E/2")
+    const m = /^\s*(?:house\s*(?:no\.?)?\s*#?\s*|h\.?\s*(?:no\.?|#)\s*)?([A-Za-z]?-?\d+(?:[\s-]?(?!(?:AWT|DHA)\b)[A-Za-z]{1,3})?(?:\s*\/\s*\d+)?)\b/i.exec(t || "");
+    if (m) return m[1].toUpperCase().replace(/\s*\/\s*/, "/");
+  }
+  return null;
+}
+/** A house no matches what the client typed with or without its "/2" part. */
+function houseKeys(h) {
+  return [houseKey(h), houseKey(String(h || "").replace(/\s*\/\s*\d+\s*$/, ""))];
+}
+/** The first release's guess (one letter only) — to spot house nos it got wrong. */
+function guessHouseNoV1(...texts) {
   for (const t of texts) {
     const m = /^\s*(?:house\s*(?:no\.?)?\s*#?\s*|h\.?\s*(?:no\.?|#)\s*)?([A-Za-z]?-?\d+(?:[\s-]?[A-Za-z])?)\b/i.exec(t || "");
     if (m) return m[1].toUpperCase();
@@ -563,6 +578,17 @@ function migrate() {
       const h = guessHouseNo(c.name, c.address);
       if (h) db.run("UPDATE clients SET house_no = ? WHERE id = ?", [h, c.id]);
     }
+  } else if (!get("SELECT 1 FROM settings WHERE key = 'house_no_guess_v3'")) {
+    // earlier guesses cut "115 AA" to "115" and "197 E/2" to "197 E" — re-guess those
+    // (only where the house no is still an old guess, never one typed by hand)
+    for (const c of all("SELECT id, name, address, house_no FROM clients")) {
+      const now = guessHouseNo(c.name, c.address);
+      const old = [guessHouseNoV1(c.name, c.address), String(now || "").replace(/\/\d+$/, "")];
+      if (now && c.house_no !== now && old.includes(c.house_no)) db.run("UPDATE clients SET house_no = ? WHERE id = ?", [now, c.id]);
+    }
+  }
+  if (!get("SELECT 1 FROM settings WHERE key = 'house_no_guess_v3'")) {
+    db.run("INSERT INTO settings (key, value) VALUES ('house_no_guess_v3', '1')");
   }
   for (const c of all("SELECT id, name, address FROM clients WHERE society IS NULL OR society = ''")) {
     db.run("UPDATE clients SET society = ? WHERE id = ?", [guessSociety(c.name, c.address), c.id]);
@@ -2358,7 +2384,7 @@ function portalLogin(houseNo, society, clientId) {
   if (!key) throw new Error("Enter your house number.");
   if (!SOCIETIES.includes(society)) throw new Error("Pick your society.");
   const matches = all("SELECT id, name, house_no, society FROM clients WHERE active = 1 AND society = ?", [society])
-    .filter((c) => houseKey(c.house_no) === key);
+    .filter((c) => houseKey(c.house_no) && houseKeys(c.house_no).includes(key));
   if (!matches.length) throw new Error(`No account found for house ${houseNo} in ${society}. Please call the dairy.`);
   const pick = clientId ? matches.find((c) => c.id === Number(clientId)) : matches.length === 1 ? matches[0] : null;
   if (!pick) return { choices: matches.map((c) => ({ id: c.id, name: c.name })) };
