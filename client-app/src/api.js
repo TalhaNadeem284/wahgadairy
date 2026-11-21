@@ -50,6 +50,9 @@ export const api = {
   payments: (token) => request("/client/payments", { token }).then((r) => r.data),
   challenges: (token) => request("/client/challenges", { token }).then((r) => r.data),
   challenge: (token, body) => request("/client/challenges", { method: "POST", token, body }).then((r) => r.data),
+  // dairy owner: farm password → home (GHAR) milk by month
+  ownerLogin: (password) => request("/client/owner-login", { method: "POST", body: { password } }),
+  homeMonth: (token, ym) => request("/client/home?m=" + encodeURIComponent(ym), { token }).then((r) => r.data),
 };
 
 /* The login is kept on the phone until the client taps "Forgot / not me". */

@@ -124,6 +124,8 @@ function noteFail(ip) {
  * changing either on the desktop logs that phone out. Tokens never give
  * access to /api/* — only to the client's own data under /client/*. */
 const TOKEN_SECRET = process.env.CLIENT_TOKEN_SECRET || crypto.createHash("sha256").update("wahga-client-token:" + PASSWORD).digest();
+// owner logins carry a fingerprint of the farm password, so changing APP_PASSWORD logs them out
+const OWNER_TAG = "owner:" + crypto.createHash("sha256").update("wahga-owner:" + PASSWORD).digest("hex").slice(0, 16);
 const b64url = (buf) => Buffer.from(buf).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 function signToken(clientId, tag) {
   const payload = b64url(JSON.stringify({ c: clientId, t: tag, iat: Date.now() }));
@@ -173,7 +175,31 @@ async function clientRoute(req, res, url, ip) {
     }
   }
 
+  // the dairy owner: the shared farm password unlocks the home-milk view (and nothing else)
+  if (p === "/client/owner-login" && req.method === "POST") {
+    if (loginBlocked(ip)) return send(res, 429, { ok: false, error: "Too many tries — wait 5 minutes." }, req);
+    const b = JSON.parse((await readBody(req, 10_000)) || "{}");
+    const given = Buffer.from(String(b.password || ""));
+    const want = Buffer.from(PASSWORD);
+    if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+      noteLoginFail(ip);
+      return send(res, 200, { ok: false, error: "Wrong password." }, req);
+    }
+    loginFails.delete(ip);
+    return send(res, 200, { ok: true, token: signToken(0, OWNER_TAG) }, req);
+  }
+
   const tok = readToken(req);
+  if (tok && tok.c === 0 && tok.t === OWNER_TAG) {
+    if (p === "/client/home" && req.method === "GET") {
+      try {
+        return send(res, 200, { ok: true, data: await serial(() => call("portalHomeMonth", [url.searchParams.get("m") || ""])) }, req);
+      } catch (err) {
+        return send(res, 200, { ok: false, error: err.message || String(err) }, req);
+      }
+    }
+    return send(res, 404, { ok: false, error: "Not found" }, req);
+  }
   if (!tok || !(await serial(() => call("portalCheck", [tok.c, tok.t])))) {
     return send(res, 401, { ok: false, error: "Please log in again." }, req);
   }

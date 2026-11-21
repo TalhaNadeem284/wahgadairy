@@ -17,12 +17,31 @@ export default function StartScreen({ onLoggedIn }) {
   const [slow, setSlow] = useState(false);
   const [error, setError] = useState("");
   const [choices, setChoices] = useState(null);
+  const [owner, setOwner] = useState(false); // "Dairy owner?" → farm password instead of house no
+  const [password, setPassword] = useState("");
   const slowTimer = useRef(null);
 
   useEffect(() => {
     // also wakes the sleeping server up while the client is typing
     api.societies().then((s) => Array.isArray(s) && s.length && setSocieties(s)).catch(() => {});
   }, []);
+
+  async function ownerSubmit() {
+    setError("");
+    if (!password) return setError("Enter the farm password.");
+    setBusy(true);
+    slowTimer.current = setTimeout(() => setSlow(true), 4000);
+    try {
+      const r = await api.ownerLogin(password);
+      await onLoggedIn({ token: r.token, owner: true });
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      clearTimeout(slowTimer.current);
+      setSlow(false);
+      setBusy(false);
+    }
+  }
 
   async function submit(clientId) {
     setError("");
@@ -51,7 +70,22 @@ export default function StartScreen({ onLoggedIn }) {
         <Text style={s.sub}>See your daily milk, bill and payments</Text>
 
         <View style={s.card}>
-          {choices ? (
+          {owner ? (
+            <>
+              <Text style={s.label}>Farm password</Text>
+              <TextInput
+                value={password}
+                onChangeText={(v) => { setPassword(v); setError(""); }}
+                placeholder="Same password as the desktop app"
+                placeholderTextColor={C.muted}
+                secureTextEntry
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={s.input}
+                onSubmitEditing={ownerSubmit}
+              />
+            </>
+          ) : choices ? (
             <>
               <Text style={s.label}>Which one are you?</Text>
               {choices.map((c) => (
@@ -90,13 +124,16 @@ export default function StartScreen({ onLoggedIn }) {
           {error ? <Text style={s.error}>{error}</Text> : null}
 
           {!choices && (
-            <Pressable style={[s.btn, busy && { opacity: 0.7 }]} onPress={() => submit()} disabled={busy}>
+            <Pressable style={[s.btn, busy && { opacity: 0.7 }]} onPress={() => (owner ? ownerSubmit() : submit())} disabled={busy}>
               {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.btnText}>Continue</Text>}
             </Pressable>
           )}
           {slow && <Text style={s.hint}>Waking up the dairy server… this can take up to a minute the first time.</Text>}
         </View>
         <Text style={s.foot}>Your details are saved on this phone. You only do this once.</Text>
+        <Pressable onPress={() => { setOwner(!owner); setChoices(null); setError(""); }} style={{ marginTop: 14, alignSelf: "center" }} hitSlop={10}>
+          <Text style={s.link}>{owner ? "‹ I am a client" : "Dairy owner? Check home milk"}</Text>
+        </Pressable>
       </ScrollView>
     </KeyboardAvoidingView>
   );

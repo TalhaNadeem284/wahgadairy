@@ -2499,6 +2499,28 @@ function portalChallenge(clientId, ch = {}) {
   return get("SELECT * FROM entry_challenges WHERE id = ?", [id]);
 }
 
+/** Owner view in the app: one month (YYYY-MM) of home (GHAR) + sample milk, newest day first. */
+function portalHomeMonth(month) {
+  ensureFresh();
+  const today = new Date().toLocaleDateString("en-CA");
+  const ym = /^\d{4}-\d{2}$/.test(month || "") ? month : today.slice(0, 7);
+  const [y, m] = ym.split("-").map(Number);
+  const from = ym + "-01";
+  const to = `${ym}-${String(new Date(y, m, 0).getDate()).padStart(2, "0")}`;
+  const byDate = new Map();
+  for (const r of all("SELECT date, kind, litres FROM home_milk WHERE date BETWEEN ? AND ?", [from, to])) {
+    const d = byDate.get(r.date) || { date: r.date, home: 0, sample: 0 };
+    d[r.kind === "sample" ? "sample" : "home"] = round2(d[r.kind === "sample" ? "sample" : "home"] + r.litres);
+    byDate.set(r.date, d);
+  }
+  const days = [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+  return {
+    month: ym, today, days,
+    home: round2(days.reduce((a, d) => a + d.home, 0)),
+    sample: round2(days.reduce((a, d) => a + d.sample, 0)),
+  };
+}
+
 /* ---- challenges on the desktop ---- */
 function listChallenges(filter = {}) {
   ensureFresh();
@@ -2569,7 +2591,7 @@ function resolveChallenge(r = {}) {
 }
 
 module.exports = {
-  portalLogin, portalCheck, portalSummary, portalMonth, portalPayments, portalChallenges, portalChallenge,
+  portalLogin, portalCheck, portalSummary, portalMonth, portalPayments, portalChallenges, portalChallenge, portalHomeMonth,
   listChallenges, challengeCounts, resolveChallenge,
   milkPlan, saveMilkPlan, deleteMilkPlan,
   MILK_CATEGORIES, EXPENSE_CATEGORIES, PAYMENT_METHODS, BILLING_CYCLES, SOCIETIES,
