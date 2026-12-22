@@ -2405,6 +2405,9 @@ VIEWS.purchases = async (main) => {
   const p0 = period("thismonth");
   const state = { from: "", to: "", sfrom: p0.from, sto: p0.to, supplier: "all", ssupplier: "all", pay: "all", dfrom: "", dto: "", dsupplier: "all" };
   let suppliers = await rpc(A.purchaseSuppliers()); // [{supplier, n, litres, cost}]
+  // saved suppliers (active) for the purchase forms; an online server that is not
+  // updated yet has no supplier records, so fall back to the names on purchases
+  const profiles = await rpc(A.suppliersList()).catch(() => suppliers.map((s) => ({ name: s.supplier })));
 
   main.innerHTML = "";
   main.append(pageHead("Purchases", "Milk bought from suppliers — Chacha Dairy, Wahga Dairy, Doodhi, etc."));
@@ -2412,10 +2415,11 @@ VIEWS.purchases = async (main) => {
   // ---- record form ----
   const formCard = el("div", { class: "card" });
   const dateI = input({ type: "date", value: todayStr() });
-  const supplierI = input({ placeholder: "e.g. Chacha Dairy", list: "supplier-list" });
-  const supplierList = el("datalist", { id: "supplier-list" });
   const qtyI = input({ type: "number", min: "0", step: "1", placeholder: "e.g. 100" });
   const priceI = input({ type: "number", min: "0", step: "0.5", placeholder: "e.g. 180" });
+  const supplierI = supplierSelect(profiles, "", (s) => {
+    if (s && s.default_price) { priceI.value = s.default_price; recalc(); }
+  }, () => render());
   const notesI = input({ placeholder: "Optional" });
   const payModeI = selectBox([{ value: "paid", label: "Paid in cash" }, { value: "credit", label: "On credit (udhaar)" }], "paid");
   const paidAmtI = input({ type: "number", min: "0", step: "1", placeholder: "0", style: "width:120px" });
@@ -2425,13 +2429,7 @@ VIEWS.purchases = async (main) => {
   const preview = el("strong", { text: money(0) });
   const recalc = () => { const q = parseFloat(qtyI.value), p = parseFloat(priceI.value); preview.textContent = money(q > 0 && p > 0 ? q * p : 0); };
   qtyI.addEventListener("input", recalc); priceI.addEventListener("input", recalc);
-  function refreshSupplierOptions() {
-    supplierList.innerHTML = "";
-    for (const s of suppliers) supplierList.append(el("option", { value: s.supplier }));
-  }
-  refreshSupplierOptions();
   formCard.append(el("h2", { text: "Record a purchase" }));
-  formCard.append(supplierList);
   formCard.append(el("div", { class: "form-grid", style: "margin-top:12px" }, [
     field("Date", dateI), field("Supplier", supplierI), field("Quantity (litres)", qtyI),
     field("Price / litre", priceI), field("Notes", notesI),
@@ -2440,6 +2438,7 @@ VIEWS.purchases = async (main) => {
   ]));
   formCard.append(el("button", { class: "btn", style: "margin-top:14px", onclick: async () => {
     try {
+      if (!supplierI.value) throw new Error("Choose a supplier (or “＋ Add new supplier…”).");
       const total = (parseFloat(qtyI.value) || 0) * (parseFloat(priceI.value) || 0);
       const amount_paid = payModeI.value === "credit" ? (parseFloat(paidAmtI.value) || 0) : total;
       await rpc(A.purchaseSave({
@@ -2449,7 +2448,7 @@ VIEWS.purchases = async (main) => {
       toast(payModeI.value === "credit" && amount_paid < total ? "Purchase recorded — on credit" : "Purchase recorded", "ok");
       qtyI.value = ""; priceI.value = ""; notesI.value = ""; paidAmtI.value = "";
       payModeI.value = "paid"; paidWrap.hidden = true; recalc();
-      suppliers = await rpc(A.purchaseSuppliers()); refreshSupplierOptions();
+      suppliers = await rpc(A.purchaseSuppliers());
       render();
     } catch (e) { toast(e.message, "err"); }
   } }, "Add purchase"));
@@ -2457,7 +2456,7 @@ VIEWS.purchases = async (main) => {
 
   // ---- section switch ----
   const sec = { v: "list" };
-  const seg = segmented([["list", "All purchases"], ["sheet", "Daily purchase sheet"], ["dues", "Supplier dues"]], sec.v, (v) => { sec.v = v; render(); });
+  const seg = segmented([["list", "All purchases"], ["sheet", "Daily purchase sheet"], ["dues", "Supplier dues"], ["suppliers", "Suppliers"]], sec.v, (v) => { sec.v = v; render(); });
   seg.style.margin = "20px 0 12px";
   main.append(seg);
   const filterWrap = el("div");
@@ -2497,6 +2496,8 @@ VIEWS.purchases = async (main) => {
       ]));
       filterWrap.append(quickDates("from", "to"));
       loadList();
+    } else if (sec.v === "suppliers") {
+      loadSuppliers();
     } else {
       filterWrap.append(el("div", { class: "row" }, [
         dateRangeControls(state.sfrom, state.sto, (f, t) => { state.sfrom = f; state.sto = t; loadSheet(); }),
@@ -2530,6 +2531,50 @@ VIEWS.purchases = async (main) => {
         onclick: () => { state[fk] = r.from; state[tk] = r.to; render(); },
       }, label)),
     ]);
+  }
+
+  /** Saved suppliers: details used by the purchase forms (name, phone, usual rate…). */
+  async function loadSuppliers() {
+    container.innerHTML = "<div class='spin'>Loading…</div>";
+    let rows;
+    try {
+      rows = await rpc(A.suppliersList(true));
+    } catch (e) {
+      container.innerHTML = "";
+      container.append(el("div", { class: "card" }, [
+        el("h2", { text: "Suppliers can't be loaded" }),
+        el("p", { class: "mini", text: /Unknown function/.test(e.message)
+          ? "The online server has not been updated for suppliers yet. Purchases still work — supplier details will appear here once the server is updated."
+          : e.message }),
+      ]));
+      return;
+    }
+    const afterSave = async () => {
+      // the purchase forms only offer active suppliers
+      profiles.splice(0, profiles.length, ...(await rpc(A.suppliersList())));
+      supplierI.refill();
+      suppliers = await rpc(A.purchaseSuppliers());
+      loadSuppliers();
+    };
+    container.innerHTML = "";
+    container.append(el("div", { class: "row between", style: "margin-bottom:10px" }, [
+      el("div", { class: "mini", text: "Suppliers you buy milk from. Active ones appear in the Supplier list when recording a purchase." }),
+      el("button", { class: "btn sm", onclick: () => supplierModal(null, afterSave) }, "＋  Add supplier"),
+    ]));
+    container.append(dataTable([
+      { header: "Supplier", render: (r) => el("strong", { text: r.name }) },
+      { header: "Phone", render: (r) => r.phone || "—" },
+      { header: "Address", render: (r) => r.address || "—" },
+      { header: "Usual rate", num: true, render: (r) => r.default_price != null ? money(r.default_price) : "—" },
+      { header: "Purchases", num: true, render: (r) => r.purchases ? `${r.purchases} · ${litres(r.litres)}` : "—" },
+      { header: "Status", render: (r) => el("span", { class: r.active ? "badge green" : "badge gray", text: r.active ? "Active" : "Inactive" }) },
+      { header: "Notes", key: "note" },
+    ], rows, {
+      onRowClick: (r) => supplierModal(r, afterSave),
+      search: ["name", "phone", "address", "note"],
+      searchPlaceholder: "Search suppliers…",
+      empty: "No suppliers yet — add one.",
+    }));
   }
 
   const owedOf = (r) => round2((Number(r.total_cost) || 0) - (r.amount_paid == null ? (Number(r.total_cost) || 0) : (Number(r.amount_paid) || 0)));
@@ -2591,7 +2636,7 @@ VIEWS.purchases = async (main) => {
       { header: "Notes", key: "supplier_notes" },
       { header: "", render: (r) => el("button", { class: "btn sm ghost", onclick: async (e) => { e.stopPropagation(); if (await confirmBox("Delete this purchase?")) { await rpc(A.purchaseDelete(r.id)); toast("Deleted", "ok"); loadList(); } } }, "✕") },
     ], rows, {
-      onRowClick: (r) => purchaseModal(r, suppliers, async () => { suppliers = await rpc(A.purchaseSuppliers()); loadList(); }),
+      onRowClick: (r) => purchaseModal(r, profiles, async () => { suppliers = await rpc(A.purchaseSuppliers()); loadList(); }),
       search: ["date", "supplier", "supplier_notes"],
       searchPlaceholder: "Search by date, supplier or note…",
       footer: (shown) => {
@@ -2778,14 +2823,14 @@ VIEWS.purchases = async (main) => {
   render();
 };
 
-function purchaseModal(purchase, suppliers, onDone) {
+function purchaseModal(purchase, profiles, onDone) {
   const box = el("div", { class: "modal", style: "width:460px" });
   const dateI = input({ type: "date", value: purchase?.date || todayStr() });
-  const supplierI = input({ value: purchase?.supplier || "", list: "supplier-list-modal", placeholder: "e.g. Chacha Dairy" });
-  const dl = el("datalist", { id: "supplier-list-modal" });
-  for (const s of suppliers || []) dl.append(el("option", { value: s.supplier }));
   const qtyI = input({ type: "number", min: "0", step: "0.5", value: purchase?.quantity_litres ?? "" });
   const priceI = input({ type: "number", min: "0", step: "0.5", value: purchase?.price_per_litre ?? "" });
+  const supplierI = supplierSelect(profiles || [], purchase?.supplier || "", (s) => {
+    if (s && s.default_price) { priceI.value = s.default_price; refreshOwed(); }
+  });
   const notesI = input({ value: purchase?.supplier_notes || "", placeholder: "Optional" });
 
   const curTotal = Number(purchase?.total_cost) || 0;
@@ -2809,7 +2854,6 @@ function purchaseModal(purchase, suppliers, onDone) {
   priceI.addEventListener("input", refreshOwed);
 
   box.append(el("h2", { text: purchase ? "Edit purchase" : "Add purchase" }));
-  box.append(dl);
   box.append(field("Date", dateI));
   box.append(field("Supplier", supplierI));
   box.append(field("Quantity (litres)", qtyI));
@@ -2853,6 +2897,92 @@ function purchaseModal(purchase, suppliers, onDone) {
     } }, "✓ Mark fully paid") : null,
     purchase ? el("button", { class: "btn danger", onclick: async () => {
       if (await confirmBox("Delete this purchase?")) { await rpc(A.purchaseDelete(purchase.id)); toast("Deleted", "ok"); close(); onDone && onDone(); }
+    } }, "Delete") : null,
+    el("button", { class: "btn ghost", onclick: close }, "Cancel"),
+  ]));
+}
+
+/** Supplier dropdown for the purchase forms: the saved suppliers plus
+ *  "＋ Add new supplier…" (opens the supplier form). `onPick(supplier)` runs when
+ *  one is chosen (used to fill in their usual rate); `onAdded()` after a new one
+ *  is saved. `profiles` is shared with the caller — call `.refill()` after changing it. */
+function supplierSelect(profiles, current, onPick, onAdded) {
+  const sel = el("select");
+  let chosen = current || "";
+  const same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  function fill() {
+    sel.innerHTML = "";
+    sel.append(el("option", { value: "" }, "— Choose supplier —"));
+    const names = profiles.map((p) => p.name);
+    // an old purchase may name a supplier that is now inactive — keep it selectable
+    if (chosen && !names.some((n) => same(n, chosen))) names.push(chosen);
+    for (const n of names) sel.append(el("option", { value: n }, n));
+    sel.append(el("option", { value: "__new" }, "＋ Add new supplier…"));
+    chosen = names.find((n) => same(n, chosen)) || "";
+    sel.value = chosen;
+  }
+  fill();
+  sel.addEventListener("change", () => {
+    if (sel.value !== "__new") {
+      chosen = sel.value;
+      onPick && onPick(profiles.find((p) => p.name === chosen) || null);
+      return;
+    }
+    sel.value = chosen; // back to the previous choice until the new supplier is saved
+    supplierModal(null, (saved) => {
+      if (!saved) return;
+      profiles.push(saved);
+      profiles.sort((a, b) => a.name.localeCompare(b.name));
+      chosen = saved.name;
+      fill();
+      onPick && onPick(saved);
+      onAdded && onAdded(saved);
+    });
+  });
+  sel.refill = fill;
+  return sel;
+}
+
+/** Add / edit a supplier: name, phone, address, usual rate per litre. */
+function supplierModal(supplier, onSaved) {
+  const box = el("div", { class: "modal", style: "width:460px" });
+  const nameI = input({ value: supplier?.name || "", placeholder: "e.g. Chacha Dairy" });
+  const phoneI = input({ value: supplier?.phone || "", placeholder: "03XX-XXXXXXX" });
+  const addrI = input({ value: supplier?.address || "", placeholder: "Village / area" });
+  const priceI = input({ type: "number", min: "0", step: "0.5", value: supplier?.default_price ?? "", placeholder: "e.g. 180" });
+  const noteI = el("textarea", { placeholder: "Optional" }, supplier?.note || "");
+  const activeI = input({ type: "checkbox" }); activeI.checked = supplier ? !!supplier.active : true;
+
+  box.append(el("h2", { text: supplier ? "Edit supplier" : "Add supplier" }));
+  box.append(field("Name", nameI));
+  box.append(field("Phone", phoneI));
+  box.append(field("Address", addrI));
+  box.append(field("Usual rate per litre (" + currency() + ") — filled in when you pick this supplier on a purchase", priceI));
+  box.append(field("Note", noteI));
+  if (supplier) box.append(el("label", { class: "row", style: "gap:8px;margin:6px 0" }, [activeI, "Active (shown in the purchase form)"]));
+  if (supplier && supplier.purchases) {
+    box.append(el("div", { class: "mini", style: "margin-top:4px" },
+      `${supplier.purchases} purchase${supplier.purchases > 1 ? "s" : ""} (${litres(supplier.litres)}). Renaming the supplier renames it on those purchases and payments too.`));
+  }
+  const close = openOverlay(box, { center: true });
+  setTimeout(() => nameI.focus(), 0);
+  box.append(el("div", { class: "drawer-actions" }, [
+    el("button", { class: "btn", onclick: async () => {
+      try {
+        const saved = await rpc(A.supplierSave({
+          id: supplier?.id, name: nameI.value, phone: phoneI.value, address: addrI.value,
+          default_price: priceI.value, note: noteI.value, active: activeI.checked,
+        }));
+        toast(supplier ? "Supplier saved" : "Supplier added", "ok"); close(); onSaved && onSaved(saved);
+      } catch (e) { toast(e.message, "err"); }
+    } }, supplier ? "Save changes" : "Add supplier"),
+    supplier ? el("button", { class: "btn danger", onclick: async () => {
+      if (!(await confirmBox(`Delete supplier “${supplier.name}”?`))) return;
+      try {
+        const r = await rpc(A.supplierDelete(supplier.id));
+        toast(r === "inactive" ? "This supplier has purchases, so it was marked inactive (hidden from the purchase form) instead of deleted." : "Supplier deleted", "ok");
+        close(); onSaved && onSaved(null);
+      } catch (e) { toast(e.message, "err"); }
     } }, "Delete") : null,
     el("button", { class: "btn ghost", onclick: close }, "Cancel"),
   ]));

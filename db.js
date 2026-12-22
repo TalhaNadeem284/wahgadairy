@@ -551,6 +551,18 @@ function migrate() {
     );
     CREATE INDEX IF NOT EXISTS idx_challenges_client ON entry_challenges(client_id);
     CREATE INDEX IF NOT EXISTS idx_challenges_status ON entry_challenges(status);
+    -- Who milk is bought from. Purchases and supplier payments keep the name
+    -- (purchases.supplier), so renaming a supplier here renames it there too.
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      phone TEXT,
+      address TEXT,
+      default_price REAL,
+      note TEXT,
+      active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
   `);
   // Columns added after the first release — safe on existing databases.
   ensureColumn("clients", "default_litres", "REAL NOT NULL DEFAULT 0");
@@ -607,6 +619,10 @@ function migrate() {
       [COD_NOTE]
     );
   }
+  // Suppliers used to be only a name typed on each purchase — give every such name a supplier record.
+  db.run(`INSERT OR IGNORE INTO suppliers (name)
+    SELECT TRIM(supplier) FROM purchases WHERE TRIM(IFNULL(supplier,'')) <> ''
+    UNION SELECT TRIM(supplier) FROM supplier_payments WHERE TRIM(IFNULL(supplier,'')) <> ''`);
 }
 
 const BILLING_CYCLES = ["10day", "monthly"]; // every 10 days (1-10, 11-20, 21-end) | once a month
@@ -1201,6 +1217,57 @@ function listSuppliers() {
   );
 }
 
+/* ---- suppliers (who milk is bought from) ---- */
+function listSupplierProfiles(includeInactive = false) {
+  ensureFresh();
+  return all(
+    `SELECT s.*,
+            (SELECT COUNT(*) FROM purchases p WHERE p.supplier = s.name COLLATE NOCASE) purchases,
+            (SELECT COALESCE(SUM(quantity_litres),0) FROM purchases p WHERE p.supplier = s.name COLLATE NOCASE) litres
+     FROM suppliers s ${includeInactive ? "" : "WHERE s.active = 1"}
+     ORDER BY s.active DESC, s.name COLLATE NOCASE`
+  );
+}
+function saveSupplier(s) {
+  const name = (s.name || "").trim();
+  if (!name) throw new Error("Enter the supplier's name.");
+  const price = s.default_price === "" || s.default_price == null ? null : round2(Number(s.default_price));
+  if (price != null && !(price >= 0)) throw new Error("Rate per litre can't be negative.");
+  if (get("SELECT id FROM suppliers WHERE name = ? COLLATE NOCASE AND id <> ?", [name, s.id || 0])) {
+    throw new Error(`A supplier named “${name}” already exists.`);
+  }
+  const active = s.active === false || s.active === 0 ? 0 : 1;
+  const vals = [name, (s.phone || "").trim() || null, (s.address || "").trim() || null, price, (s.note || "").trim() || null, active];
+  return tx(() => {
+    let id = s.id;
+    if (id) {
+      const old = get("SELECT name FROM suppliers WHERE id = ?", [id]);
+      if (!old) throw new Error("That supplier no longer exists.");
+      db.run("UPDATE suppliers SET name=?, phone=?, address=?, default_price=?, note=?, active=? WHERE id=?", [...vals, id]);
+      if (old.name !== name) {
+        db.run("UPDATE purchases SET supplier = ? WHERE supplier = ? COLLATE NOCASE", [name, old.name]);
+        db.run("UPDATE supplier_payments SET supplier = ? WHERE supplier = ? COLLATE NOCASE", [name, old.name]);
+      }
+    } else {
+      db.run("INSERT INTO suppliers (name, phone, address, default_price, note, active) VALUES (?,?,?,?,?,?)", vals);
+      id = lastId();
+    }
+    return get("SELECT * FROM suppliers WHERE id = ?", [id]);
+  });
+}
+function deleteSupplier(id) {
+  const s = get("SELECT name FROM suppliers WHERE id = ?", [id]);
+  if (!s) return "deleted";
+  const used = get("SELECT COUNT(*) n FROM purchases WHERE supplier = ? COLLATE NOCASE", [s.name]).n +
+    get("SELECT COUNT(*) n FROM supplier_payments WHERE supplier = ? COLLATE NOCASE", [s.name]).n;
+  if (used) {   // keep the purchase history — just hide them from the purchase form
+    run("UPDATE suppliers SET active = 0 WHERE id = ?", [id]);
+    return "inactive";
+  }
+  run("DELETE FROM suppliers WHERE id = ?", [id]);
+  return "deleted";
+}
+
 /** One row per supplier: milk bought, paid at purchase, paid later (from the
  *  supplier_payments ledger) and what's still owed. `onlyOwing` → drop rows
  *  that are square. */
@@ -1260,6 +1327,7 @@ function saveSupplierPayment(p) {
   const amount = round2(Number(p.amount) || 0);
   const supplier = (p.supplier || "").trim();
   if (!supplier) throw new Error("Supplier is required.");
+  run("INSERT OR IGNORE INTO suppliers (name) VALUES (?)", [supplier]);
   if (amount <= 0) throw new Error("Amount must be greater than 0.");
   if (!p.date) throw new Error("Date is required.");
   const method = (p.method || "").trim() || null;
@@ -1491,6 +1559,7 @@ function savePurchase(p) {
   const paid = (p.amount_paid === undefined || p.amount_paid === null || p.amount_paid === "")
     ? total
     : Math.max(0, Math.min(total, round2(Number(p.amount_paid) || 0)));
+  if (supplier) run("INSERT OR IGNORE INTO suppliers (name) VALUES (?)", [supplier]);
   if (p.id) {
     run("UPDATE purchases SET date=?, quantity_litres=?, price_per_litre=?, total_cost=?, supplier=?, supplier_notes=?, amount_paid=? WHERE id=?", [
       p.date, qty, price, total, supplier, notes, paid, p.id,
@@ -2602,6 +2671,7 @@ module.exports = {
   listEntries, saveEntry, deleteEntry, saveDailyRound, dailyRound,
   listPayments, savePayment, deletePayment, settlements,
   listPurchases, savePurchase, deletePurchase, listSuppliers, supplierCredit,
+  listSupplierProfiles, saveSupplier, deleteSupplier,
   supplierAccounts, listSupplierPayments, saveSupplierPayment, deleteSupplierPayment,
   loanAccounts, listLoans, saveLoan, deleteLoan,
   staffAccounts, saveStaff, deleteStaff, listSalaryPayments, saveSalaryPayment, saveSalaryMonth, deleteSalaryMonth,

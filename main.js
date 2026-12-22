@@ -366,6 +366,9 @@ handle("purchases:save", (p) => { requireDb(); return db.savePurchase(p); });
 handle("purchases:delete", (id) => { requireDb(); return db.deletePurchase(id); });
 handle("purchases:suppliers", () => { requireDb(); return db.listSuppliers(); });
 handle("purchases:credit", () => { requireDb(); return db.supplierCredit(); });
+handle("suppliers:list", (inc) => { requireDb(); return db.listSupplierProfiles(inc); });
+handle("suppliers:save", (s) => { requireDb(); return db.saveSupplier(s); });
+handle("suppliers:delete", (id) => { requireDb(); return db.deleteSupplier(id); });
 handle("suppliers:accounts", (onlyOwing) => { requireDb(); return db.supplierAccounts(onlyOwing); });
 handle("suppliers:payList", (filter) => { requireDb(); return db.listSupplierPayments(filter || {}); });
 handle("suppliers:paySave", (p) => { requireDb(); return db.saveSupplierPayment(p); });
@@ -424,9 +427,22 @@ handle("morning:paymentDelete", (id) => { requireDb(); return db.deleteMorningPa
 handle("morning:settlements", () => { requireDb(); return db.morningSettlements(); });
 handle("morning:sheet", (from, to, buyerId) => { requireDb(); return db.morningDailySheet(from, to, buyerId); });
 
+// Load a printable document through a temp file rather than a data: URL.
+// Chromium caps URLs at 2 MB, and a batch of client invoices (URL-encoded)
+// goes past that, which left the print preview / PDF as a blank page.
+async function loadPrintHtml(pw, html) {
+  const file = path.join(app.getPath("temp"), `wahga-print-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.html`);
+  fs.writeFileSync(file, html, "utf8");
+  try {
+    await pw.loadFile(file);
+  } finally {
+    fs.unlink(file, () => {});
+  }
+}
+
 handle("print:html", async (html) => {
   const pw = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
-  await pw.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  await loadPrintHtml(pw, html);
   return await new Promise((resolve) => {
     pw.webContents.print(
       { silent: false, printBackground: true, margins: { marginType: "none" } },
@@ -446,7 +462,7 @@ handle("print:pdf", async (html, suggestedName) => {
   });
   if (res.canceled) return { canceled: true };
   const pw = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
-  await pw.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  await loadPrintHtml(pw, html);
   const data = await pw.webContents.printToPDF({ printBackground: true, pageSize: "A4" });
   fs.writeFileSync(res.filePath, data);
   pw.close();
@@ -469,7 +485,7 @@ handle("print:pdfMany", async (docs, folderName) => {
   const saved = [];
   try {
     for (const d of docs || []) {
-      await pw.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(d.html));
+      await loadPrintHtml(pw, d.html);
       const data = await pw.webContents.printToPDF({ printBackground: true, pageSize: "A4" });
       const file = path.join(dir, String(d.name || "invoice").replace(/[<>:"/\\|?*]+/g, "-") + ".pdf");
       fs.writeFileSync(file, data);
